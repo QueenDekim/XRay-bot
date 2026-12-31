@@ -17,6 +17,10 @@ class Config(BaseModel):
     XUI_SERVER_NAME: str = os.getenv("XUI_SERVER_NAME", "domain.com")
     XUI_VERIFY_SSL: bool = Field(default=os.getenv("XUI_VERIFY_SSL", "True").lower() == "true")
     PAYMENT_TOKEN: str = os.getenv("PAYMENT_TOKEN", "")
+    # Оплата в Nano (XNO) напрямую на свой адрес. Пусто = выключено.
+    NANO_ADDRESS: str = os.getenv("NANO_ADDRESS", "")
+    NANO_RPC_URL: str = os.getenv("NANO_RPC_URL", "https://rainstorm.city/api")
+    NANO_QUOTE_MINUTES: int = Field(default=int(os.getenv("NANO_QUOTE_MINUTES", "30") or 30))
     INBOUND_ID: int = Field(default=os.getenv("INBOUND_ID", 1))
     REALITY_PUBLIC_KEY: str = os.getenv("REALITY_PUBLIC_KEY", "")
     REALITY_FINGERPRINT: str = os.getenv("REALITY_FINGERPRINT", "chrome")

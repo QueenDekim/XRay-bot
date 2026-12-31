@@ -82,6 +82,14 @@ Mandatory parameters in `.env`:
 - `INBOUND_ID` - Inbound ID in the 3X-UI panel
 - Reality parameters (public key, fingerprint, SNI, etc.)
 
+Optional, Nano (XNO) payments straight to your own wallet, with no payment provider:
+
+- `NANO_ADDRESS` - your Nano address (`nano_...`). When set, the bot offers Nano payment (next to card payment if `PAYMENT_TOKEN` is set)
+- `NANO_RPC_URL` - Nano node used to check payments (default `https://rainstorm.city/api`, or your own)
+- `NANO_QUOTE_MINUTES` - how many minutes an invoice stays valid (default 30)
+
+The bot converts the ruble price to XNO at the CoinGecko rate and adds a tag under 0.001 XNO so each invoice has a unique amount. The user pays with the QR code or `nano:` link, taps "Check payment", and the bot finds the confirmed transfer of that exact amount through the node. The bot holds no keys and never sends funds.
+
 **Optional parameters for temporary profiles:**
 
 - `TEMP_INBOUND_ID` - Inbound ID for temporary profiles (default: 2)
