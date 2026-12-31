@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 from datetime import datetime, timedelta
 import logging
@@ -26,6 +27,20 @@ class StaticProfile(Base):
     name = Column(String)
     vless_url = Column(String)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class NanoPayment(Base):
+    """Счёт на оплату в Nano: точная сумма, срок и хэш блока после оплаты."""
+    __tablename__ = 'nano_payments'
+    id = Column(Integer, primary_key=True)
+    telegram_id = Column(Integer, index=True)
+    months = Column(Integer)
+    amount_raw = Column(String)
+    amount_xno = Column(String)
+    address = Column(String)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime)
+    block_hash = Column(String, unique=True, nullable=True)
+    paid = Column(Boolean, default=False)
 
 engine = create_engine('sqlite:///users.db', echo=False)
 Session = sessionmaker(bind=engine)
@@ -218,3 +233,47 @@ def validate_and_fix_subscription_date(subscription_end: datetime) -> datetime:
         return now + timedelta(days=3)  # Даем 3 дня тестового периода
     
     return subscription_end
+
+async def create_nano_payment(telegram_id: int, months: int, amount_raw: str, amount_xno: str,
+                              address: str, expires_at: datetime) -> int:
+    with Session() as session:
+        payment = NanoPayment(telegram_id=telegram_id, months=months, amount_raw=amount_raw,
+                              amount_xno=amount_xno, address=address, expires_at=expires_at)
+        session.add(payment)
+        session.commit()
+        return payment.id
+
+
+async def get_nano_payment(payment_id: int):
+    with Session() as session:
+        return session.get(NanoPayment, payment_id)
+
+
+async def open_nano_amounts() -> set:
+    """Суммы открытых (неоплаченных и не истёкших) счетов."""
+    with Session() as session:
+        rows = session.query(NanoPayment.amount_raw).filter(
+            NanoPayment.paid.is_(False), NanoPayment.expires_at > datetime.utcnow()).all()
+        return {row[0] for row in rows}
+
+
+async def credited_nano_blocks() -> set:
+    with Session() as session:
+        rows = session.query(NanoPayment.block_hash).filter(NanoPayment.block_hash.isnot(None)).all()
+        return {row[0] for row in rows}
+
+
+async def mark_nano_paid(payment_id: int, block_hash: str) -> bool:
+    """Отмечает счёт оплаченным. False, если он уже оплачен или блок уже засчитан."""
+    with Session() as session:
+        try:
+            # Одним UPDATE с условием paid = false: два одновременных нажатия
+            # «Проверить» не могут оба выдать подписку.
+            updated = session.query(NanoPayment).filter(
+                NanoPayment.id == payment_id, NanoPayment.paid.is_(False)
+            ).update({NanoPayment.paid: True, NanoPayment.block_hash: block_hash}, synchronize_session=False)
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            return False
+        return updated == 1

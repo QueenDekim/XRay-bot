@@ -3,6 +3,9 @@ import logging
 import json
 import io
 import qrcode
+import random
+import aiohttp
+import nano
 from datetime import datetime, timedelta
 from aiogram import Dispatcher, Router, F, Bot
 from aiogram.types import Message, CallbackQuery, LabeledPrice, PreCheckoutQuery, BufferedInputFile
@@ -14,7 +17,9 @@ from config import config
 from database import (
     StaticProfile, get_user, create_user, update_subscription, 
     get_all_users, create_static_profile, get_static_profiles, 
-    User, Session, get_user_stats as db_user_stats, delete_user
+    User, Session, get_user_stats as db_user_stats, delete_user,
+    create_nano_payment, get_nano_payment, open_nano_amounts,
+    credited_nano_blocks, mark_nano_paid
 )
 from functions import (
     create_vless_profile, delete_client_by_email, generate_vless_url, 
@@ -391,16 +396,46 @@ async def renew_subscription(callback: CallbackQuery):
         parse_mode='Markdown'
     )
 
+def nano_enabled() -> bool:
+    return bool(nano.normalize_address(config.NANO_ADDRESS))
+
+
 @router.callback_query(F.data.startswith("pay_"))
 async def process_payment(callback: CallbackQuery, bot: Bot):
     await callback.answer()
-    
+
     try:
         months = int(callback.data.split("_")[1])
-        if months not in config.PRICES:
-            await callback.message.answer("❌ Неверный период подписки")
-            return
-            
+    except (IndexError, ValueError):
+        months = 0
+    if months not in config.PRICES:
+        await callback.message.answer("❌ Неверный период подписки")
+        return
+
+    if nano_enabled() and config.PAYMENT_TOKEN:
+        # Два способа оплаты: даём выбрать.
+        builder = InlineKeyboardBuilder()
+        builder.button(text="💳 Картой", callback_data=f"paycard_{months}")
+        builder.button(text="Nano (XNO)", callback_data=f"paynano_{months}")
+        builder.button(text="⬅️ Назад", callback_data="back_to_menu")
+        builder.adjust(1)
+        await callback.message.answer("Выберите способ оплаты:", reply_markup=builder.as_markup())
+    elif nano_enabled():
+        await send_nano_invoice(callback, months)
+    else:
+        await send_card_invoice(callback, bot, months)
+
+
+@router.callback_query(F.data.startswith("paycard_"))
+async def process_card_payment(callback: CallbackQuery, bot: Bot):
+    await callback.answer()
+    months = int(callback.data.split("_")[1])
+    if months in config.PRICES:
+        await send_card_invoice(callback, bot, months)
+
+
+async def send_card_invoice(callback: CallbackQuery, bot: Bot, months: int):
+    try:
         final_price = config.calculate_price(months)
         suffix = "месяц" if months == 1 else "месяца" if months in (2,3,4) else "месяцев"
         # Создаем инвойс для оплаты
@@ -435,60 +470,176 @@ async def process_successful_payment(message: Message, bot: Bot):
         payload = message.successful_payment.invoice_payload
         if payload.startswith("subscription_"):
             months = int(payload.split("_")[1])
-            final_price = config.calculate_price(months)  # Переводим обратно в рубли
-            
-            # Получаем информацию о пользователе
-            user = await get_user(message.from_user.id)
-            if not user:
-                await message.answer("❌ Ошибка: пользователь не найден")
-                return
-            
-            # Определяем тип действия (покупка или продление)
-            now = datetime.utcnow()
-            action_type = "продлена" if user.subscription_end > now else "куплена"
-            
-            # Обновляем подписку
-            success = await update_subscription(message.from_user.id, months)
-            suffix = "месяц" if months == 1 else "месяца" if months in (2,3,4) else "месяцев"
-            if success:
-                # Получаем обновленные данные пользователя
-                updated_user = await get_user(message.from_user.id)
-                
-                # Если у пользователя есть профиль, обновляем expiry_time в 3x-ui
-                if updated_user and updated_user.vless_profile_data:
-                    try:
-                        profile_data = safe_json_loads(updated_user.vless_profile_data, default={})
-                        email = profile_data.get("email")
-                        if email:
-                            expiry_time = get_safe_expiry_timestamp(updated_user.subscription_end)
-                            logger.info(f"📅 Updating expiry time for user {message.from_user.id}: {expiry_time}")
-                            await update_client_expiry(email, expiry_time)
-                            logger.info(f"✅ Updated expiry time in 3x-ui for user {message.from_user.id}")
-                    except Exception as e:
-                        logger.error(f"🛑 Failed to update expiry time in 3x-ui: {e}")
-                
-                await message.answer(
-                    f"✅ Оплата прошла успешно! Ваша подписка {action_type} на {months} {suffix}.\n\n"
-                    "Спасибо за покупку! 🎉"
-                )
-                
-                # Отправляем уведомление администраторам
-                admin_message = (
-                    f"{action_type.capitalize()} подписка пользователем "
-                    f"`{user.full_name}` | `{user.telegram_id}` "
-                    f"на {months} {suffix} - {final_price}₽"
-                )
-                
-                for admin_id in config.ADMINS:
-                    try:
-                        await bot.send_message(admin_id, admin_message, parse_mode='Markdown')
-                    except Exception as e:
-                        logger.error(f"🛑 Failed to send notification to admin {admin_id}: {e}")
-            else:
-                await message.answer("❌ Ошибка при обновлении подписки")
+            await grant_subscription(bot, message.from_user.id, months, message.answer)
     except Exception as e:
         logger.error(f"🛑 Successful payment processing error: {e}")
         await message.answer("❌ Ошибка при обработке платежа")
+
+
+async def grant_subscription(bot: Bot, telegram_id: int, months: int, reply, method: str = "") -> bool:
+    """Продлевает подписку после оплаты (картой или в Nano) и уведомляет админов."""
+    final_price = config.calculate_price(months)  # Переводим обратно в рубли
+
+    # Получаем информацию о пользователе
+    user = await get_user(telegram_id)
+    if not user:
+        await reply("❌ Ошибка: пользователь не найден")
+        return False
+
+    # Определяем тип действия (покупка или продление)
+    now = datetime.utcnow()
+    action_type = "продлена" if user.subscription_end > now else "куплена"
+
+    # Обновляем подписку
+    success = await update_subscription(telegram_id, months)
+    suffix = "месяц" if months == 1 else "месяца" if months in (2,3,4) else "месяцев"
+    if not success:
+        await reply("❌ Ошибка при обновлении подписки")
+        return False
+
+    # Получаем обновленные данные пользователя
+    updated_user = await get_user(telegram_id)
+
+    # Если у пользователя есть профиль, обновляем expiry_time в 3x-ui
+    if updated_user and updated_user.vless_profile_data:
+        try:
+            profile_data = safe_json_loads(updated_user.vless_profile_data, default={})
+            email = profile_data.get("email")
+            if email:
+                expiry_time = get_safe_expiry_timestamp(updated_user.subscription_end)
+                logger.info(f"📅 Updating expiry time for user {telegram_id}: {expiry_time}")
+                await update_client_expiry(email, expiry_time)
+                logger.info(f"✅ Updated expiry time in 3x-ui for user {telegram_id}")
+        except Exception as e:
+            logger.error(f"🛑 Failed to update expiry time in 3x-ui: {e}")
+
+    await reply(
+        f"✅ Оплата прошла успешно! Ваша подписка {action_type} на {months} {suffix}.\n\n"
+        "Спасибо за покупку! 🎉"
+    )
+
+    # Отправляем уведомление администраторам
+    admin_message = (
+        f"{action_type.capitalize()} подписка пользователем "
+        f"`{user.full_name}` | `{user.telegram_id}` "
+        f"на {months} {suffix} - {final_price}₽{method}"
+    )
+
+    for admin_id in config.ADMINS:
+        try:
+            await bot.send_message(admin_id, admin_message, parse_mode='Markdown')
+        except Exception as e:
+            logger.error(f"🛑 Failed to send notification to admin {admin_id}: {e}")
+    return True
+
+
+NANO_SLACK = timedelta(minutes=10)
+
+
+@router.callback_query(F.data.startswith("paynano_"))
+async def process_nano_payment(callback: CallbackQuery):
+    await callback.answer()
+    months = int(callback.data.split("_")[1])
+    if months in config.PRICES:
+        await send_nano_invoice(callback, months)
+
+
+async def send_nano_invoice(callback: CallbackQuery, months: int):
+    """Счёт в Nano: точная сумма, адрес, QR-код и кнопка проверки."""
+    address = nano.normalize_address(config.NANO_ADDRESS)
+    async with aiohttp.ClientSession() as session:
+        rate = await nano.fetch_rate(session, "rub")
+    if not address or rate <= 0:
+        await callback.message.answer("❌ Оплата в Nano сейчас недоступна, попробуйте позже")
+        return
+
+    # Метка, чтобы у двух открытых счетов не было одной суммы.
+    taken = await open_nano_amounts()
+    micro = 0
+    for _ in range(50):
+        micro = nano.quote_micro(config.calculate_price(months), rate, random.randint(1, 999))
+        if nano.micro_to_raw(micro) not in taken:
+            break
+        micro = 0
+    if micro <= 0:
+        await callback.message.answer("❌ Не удалось создать счёт, попробуйте ещё раз")
+        return
+
+    raw = nano.micro_to_raw(micro)
+    xno = nano.micro_to_xno(micro)
+    expires_at = datetime.utcnow() + timedelta(minutes=max(10, config.NANO_QUOTE_MINUTES))
+    payment_id = await create_nano_payment(callback.from_user.id, months, raw, xno, address, expires_at)
+    uri = nano.payment_uri(address, raw)
+
+    qr = qrcode.QRCode(version=1, box_size=10, border=5)
+    qr.add_data(uri)
+    qr.make(fit=True)
+    img_byte_arr = io.BytesIO()
+    qr.make_image(fill_color="black", back_color="white").save(img_byte_arr, format='PNG')
+    photo = BufferedInputFile(img_byte_arr.getvalue(), filename="nano.png")
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Проверить оплату", callback_data=f"nanocheck_{payment_id}")
+    builder.button(text="⬅️ В меню", callback_data="back_to_menu")
+    builder.adjust(1)
+
+    await callback.message.answer_photo(
+        photo=photo,
+        caption=(
+            f"Оплата {months} мес. в Nano (XNO)\n\n"
+            f"Сумма (точно): <code>{xno}</code> XNO\n"
+            f"Адрес: <code>{address}</code>\n\n"
+            f"Отсканируйте QR-код кошельком Nano или отправьте ровно эту сумму: "
+            f"последние цифры указывают на ваш счёт.\n"
+            f"Счёт действует до {expires_at.strftime('%H:%M')} UTC. "
+            f"После перевода нажмите «Проверить оплату»."
+        ),
+        parse_mode='HTML',
+        reply_markup=builder.as_markup()
+    )
+
+
+@router.callback_query(F.data.startswith("nanocheck_"))
+async def check_nano_payment(callback: CallbackQuery, bot: Bot):
+    try:
+        payment_id = int(callback.data.split("_")[1])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+    payment = await get_nano_payment(payment_id)
+    if not payment or payment.telegram_id != callback.from_user.id:
+        await callback.answer("Счёт не найден", show_alert=True)
+        return
+    if payment.paid:
+        await callback.answer("Этот счёт уже оплачен ✅", show_alert=True)
+        return
+    if datetime.utcnow() > payment.expires_at + NANO_SLACK:
+        await callback.answer("Срок счёта истёк. Создайте новый.", show_alert=True)
+        return
+
+    epoch = datetime(1970, 1, 1)
+    async with aiohttp.ClientSession() as session:
+        block_hash = await nano.find_payment(
+            nano.node_rpc(session, config.NANO_RPC_URL),
+            payment.address,
+            payment.amount_raw,
+            int((payment.created_at - NANO_SLACK - epoch).total_seconds()),
+            int((payment.expires_at + NANO_SLACK - epoch).total_seconds()),
+            await credited_nano_blocks(),
+        )
+    if block_hash is False:
+        await callback.answer("Нода Nano не ответила, попробуйте через минуту", show_alert=True)
+        return
+    if not block_hash:
+        await callback.answer("Перевод пока не найден. Если вы уже отправили, подождите несколько секунд.", show_alert=True)
+        return
+    if not await mark_nano_paid(payment.id, block_hash):
+        await callback.answer("Этот счёт уже оплачен ✅", show_alert=True)
+        return
+
+    await callback.answer()
+    await grant_subscription(bot, callback.from_user.id, payment.months, callback.message.answer,
+                             method=f" (Nano, блок `{block_hash[:16]}…`)")
 
 @router.callback_query(F.data == "admin_menu")
 async def admin_menu(callback: CallbackQuery):
